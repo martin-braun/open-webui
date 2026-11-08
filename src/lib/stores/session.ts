@@ -12,6 +12,7 @@ let renewAt = Infinity;
 let generation = 0;
 let revision = 0;
 let renewal: Promise<BrowserSession | null> | undefined;
+let realtimeCall: { callId: string; refresh: (requestId: string) => Promise<void> } | undefined;
 let channel: BroadcastChannel | undefined;
 let lastActivityReport = -Infinity;
 
@@ -19,6 +20,17 @@ export const getAccessToken = () => nativeToken;
 export const hasSession = () => session !== null;
 export const sessionRevision = () => revision;
 export const expiresSoon = () => hasSession() && Date.now() >= renewAt;
+
+export function watchRealtimeSession(callId: string, refresh: (requestId: string) => Promise<void>) {
+	const call = { callId, refresh };
+	realtimeCall = call;
+	return () => {
+		if (realtimeCall === call) realtimeCall = undefined;
+	};
+}
+
+// A rotation already posted without this call must set its cookie before the handshake.
+export const pendingBrowserRenewal = () => renewal;
 
 function remember(expires_at: number) {
 	revision++;
@@ -164,13 +176,14 @@ export function renewBrowserSession(
 		const request_id = localStorage.getItem(REQUEST_ID_KEY) ?? uuid();
 		localStorage.setItem(REQUEST_ID_KEY, request_id);
 		const socket_id = socket?.connected ? socket.id : undefined;
+		const call = realtimeCall;
 		const post = (proof?: Awaited<ReturnType<typeof signBrowserChallenge>>) =>
 			fetcher(`${WEBUI_API_BASE_URL}/auths/sessions/refresh/browser`, {
 				method: 'POST',
 				credentials: 'same-origin',
 				cache: 'no-store',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ request_id, proof, socket_id })
+				body: JSON.stringify({ request_id, proof, socket_id, realtime_call_id: call?.callId })
 			});
 		const request = async () => {
 			const response = await post();
@@ -193,14 +206,14 @@ export function renewBrowserSession(
 		if (!result) return null;
 		if (!Number.isFinite(result.expires_at)) throw new Error('Invalid session expiry');
 		remember(result.expires_at);
-		if (socket_id && socket?.connected && socket.id === socket_id) {
-			// Finish before another tab rotates the same cookie and replaces the refresh record.
-			// A missed acknowledgement must not undo a successful HTTP refresh.
-			await socket
-				.timeout(5000)
-				.emitWithAck('session:refresh', request_id)
-				.catch(() => false);
-		}
+		// Notify both connections under the same lock before another tab replaces the
+		// rotation record. A missed acknowledgement cannot undo a successful renewal.
+		await Promise.allSettled([
+			socket_id && socket?.connected && socket.id === socket_id
+				? socket.timeout(5000).emitWithAck('session:refresh', request_id)
+				: undefined,
+			call && call === realtimeCall ? call.refresh(request_id) : undefined
+		]);
 		return session;
 	}).finally(() => {
 		renewal = undefined;
