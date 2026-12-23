@@ -105,6 +105,7 @@
 	import { announce } from '$lib/utils/announce';
 	import { AudioQueue } from '$lib/utils/audio';
 	import { RealtimeCall, getBridgeTurnState, type BridgeSubmission } from '$lib/utils/realtime';
+	import type { DuplexChat } from '$lib/utils/duplex-history';
 	import { acquireWakeLock } from '$lib/utils/wakeLock';
 	import { routeAvatarAnimation } from '$lib/utils/voice-avatar';
 	import {
@@ -1239,6 +1240,7 @@
 	};
 
 	const initEmbeddedDraft = async () => {
+		bridge?.end();
 		const signal = startChatLoad();
 		modelDefaults = null;
 		machineContext = embeddedDraft?.machineContext ?? null;
@@ -1927,6 +1929,7 @@
 	};
 	$: if (!prompt.trim()) emitTyping(false);
 
+	const duplexWrites = new WeakMap<typeof history, Promise<void>>();
 	const mergeChatMessages = (
 		incoming: typeof history,
 		baseline: Record<string, any> | null = null
@@ -1959,6 +1962,9 @@
 			Object.keys(next).some((id) => !history.messages[id]);
 		for (const [id, message] of Object.entries(next) as [string, any][]) {
 			const local = history.messages[id];
+			const liveVoice =
+				local?.meta?.voice?.duplex &&
+				(bridge?.ownsDuplex(local.meta.voice.call_id) || duplexWrites.has(history));
 			if (!baseline && !local && message.role === 'assistant' && message.done === false)
 				getMessageStream($chatId, id);
 			const incomingSequence = incomingSequences?.[id];
@@ -1985,7 +1991,7 @@
 			if (
 				!local ||
 				streamAdvanced ||
-				(!staleStream && !ownActive && (!baseline || baseline[id] === local))
+				(!liveVoice && !staleStream && !ownActive && (!baseline || baseline[id] === local))
 			) {
 				history.messages[id] = { ...local, ...message };
 				if (typeof incomingSequence === 'number' && !message.done) {
@@ -2028,7 +2034,16 @@
 				const fresh = await getChatById(getAccessToken(), id, signal);
 				if ($chatId !== id || joinedChatId !== id || signal.aborted) return;
 				// Nothing happened since the chat was shown from the cache: load the server's copy.
-				if (fresh && cachedHistory && !loading && !generating && equal(history, cachedHistory)) {
+				if (
+					fresh &&
+					cachedHistory &&
+					!loading &&
+					!generating &&
+					!bridge?.connecting &&
+					!bridge?.connected &&
+					!duplexWrites.has(history) &&
+					equal(history, cachedHistory)
+				) {
 					await loadChat(signal, fresh);
 					return;
 				}
@@ -3140,6 +3155,82 @@
 		return id;
 	};
 
+	const duplexChat = (): DuplexChat => {
+		const graph = history;
+		const signal = chatLoadController.signal;
+		const temporary = $temporaryChat;
+		const owner = $user?.id;
+		let id = $chatId;
+		const messages = createMessagesList(graph, graph.currentId)
+			.filter(
+				(message) =>
+					!message.meta?.internal &&
+					!message.error &&
+					message.done !== false &&
+					message.meta?.status !== 'pending'
+			)
+			.map((message) => ({ role: message.role, content: visibleMessageText(message) }));
+
+		return {
+			graph,
+			anchor: graph.currentId,
+			messages,
+			changed: () => {
+				if (history !== graph) return;
+				history = history;
+				autoScrollToBottom();
+			},
+			save: async (ids) => {
+				// Serialize across rapid reconnects too. Keep graph identity stable while
+				// initChatHandler sets up the folder, machine, tabs and chat ID.
+				const previous = duplexWrites.get(graph) ?? Promise.resolve();
+				const write = previous.then(async () => {
+					if (!owner || owner !== $user?.id) throw new Error('Voice chat owner changed');
+					if (!id) {
+						if (history !== graph || signal.aborted || temporary !== $temporaryChat)
+							throw new Error('Voice chat changed');
+						const createdId = $chatId || (await getChatId(graph, [], signal));
+						if (!createdId) throw new Error('Voice chat initialization interrupted');
+						id = createdId;
+					}
+					if (temporary) return;
+					if (owner !== $user?.id || isTemporaryChatId(id)) throw new Error('Voice chat changed');
+					const changed = Object.fromEntries(ids.map((key) => [key, graph.messages[key]]));
+					const currentId = graph.currentId;
+					const result = await updateChatById(getAccessToken(), id, {
+						history: {
+							...(currentId && ids.includes(currentId) && { currentId }),
+							messages: changed
+						}
+					});
+					// The history API can preserve an existing record instead of applying a patch.
+					for (const message of Object.values(changed)) {
+						if (!message?.meta?.voice?.duplex) continue;
+						const stored = result?.chat?.history?.messages?.[message.id];
+						const voice = message.meta.voice;
+						if (
+							stored?.id !== message.id ||
+							stored.role !== message.role ||
+							stored.content !== message.content ||
+							stored.parentId !== message.parentId ||
+							stored.meta?.voice?.call_id !== voice.call_id ||
+							stored.meta.voice.item_id !== voice.item_id ||
+							stored.meta.voice.input_item_id !== voice.input_item_id ||
+							stored.meta.voice.transcription !== voice.transcription
+						)
+							throw new Error('Voice chat update not confirmed');
+					}
+				});
+				duplexWrites.set(graph, write);
+				try {
+					await write;
+				} finally {
+					if (duplexWrites.get(graph) === write) duplexWrites.delete(graph);
+				}
+			}
+		};
+	};
+
 	const saveVoice = async (id: string, voice: any) => {
 		const message = history.messages[id];
 		if (!message) return;
@@ -3164,7 +3255,8 @@
 
 	onMount(() => {
 		bridge = new RealtimeCall({
-			context: () => {
+			duplexChat,
+			context: (includeMessages = true) => {
 				const model =
 					selectedModelIds.length === 1
 						? ($models ?? []).find((model) => model.id === selectedModelIds[0])
@@ -3175,7 +3267,7 @@
 					machineId: $selectedMachineId || undefined,
 					voiceModel: $config?.audio?.realtime?.model,
 					voice: model?.info?.meta?.voice?.voice || $config?.audio?.realtime?.voice,
-					messages: createMessagesList(history, history.currentId).map((message) => {
+					messages: (includeMessages ? createMessagesList(history, history.currentId) : []).map((message) => {
 						const voice = message.meta?.voice;
 						const spoken = voice && message.model === voice.model && !message.output?.length;
 						const state = getBridgeTurnState(message);
@@ -5155,7 +5247,7 @@
 		initializedMachineChatId = id;
 	};
 
-	const getChatId = async (_history: typeof history, inputFiles = files) => {
+	const getChatId = async (_history: typeof history, inputFiles = files, duplexSignal?: AbortSignal) => {
 		let _chatId = $chatId;
 		const machineId =
 			machineIdOf(inputFiles.find((file) => file.type === 'filesystem')) ?? $selectedMachineId;
@@ -5178,6 +5270,7 @@
 					toast.error($i18n.t('Failed to create chat'));
 					return null;
 				}
+				if (duplexSignal?.aborted) return createdChat.id;
 				if (history !== _history) return null;
 
 				chat = createdChat;
@@ -5196,19 +5289,23 @@
 			}
 			if (
 				!_chatId &&
-				(tabbed ||
+				// Duplex has no later chat completion to create the backing chat.
+				(duplexSignal ||
+					tabbed ||
 					$selectedFolder ||
 					context?.currentDirectory ||
 					tabs?.hasTerminalTabs() ||
 					isPerChatMachine(machineId))
 			) {
-				_chatId = await initChatHandler(_history);
+				_chatId = await initChatHandler(_history, duplexSignal);
 			}
 			await tick();
+			if (duplexSignal?.aborted) return _chatId;
 			if (isPerChatMachine($selectedMachineId)) void refreshAgentModels();
 		}
 		if (history !== _history) return null;
 		if (_chatId) await tabs?.attachChatViewTo(_chatId);
+		if (duplexSignal) return _chatId;
 		if (history !== _history || $chatId !== _chatId) return null;
 		// Also covers temporary/embedded chats and retries after a failed initialization.
 		if (_chatId) await initializeMachineDirectory(_chatId, context);
@@ -6333,7 +6430,7 @@
 		}
 	};
 
-	const initChatHandler = async (_history: typeof history) => {
+	const initChatHandler = async (_history: typeof history, duplexSignal?: AbortSignal) => {
 		let _chatId = $chatId;
 		const selectedFolderId = $selectedFolder?.id ?? draftFolderId;
 		const context = machineContext;
@@ -6361,10 +6458,13 @@
 				chatVariables,
 				draftTaskId
 			);
-			draftTaskId = null;
-
 			if (!createdChat?.id) throw new Error($i18n.t('Failed to create chat'));
-			if (!Object.values(_history.messages).some((message) => message.role === 'assistant')) {
+			// A delayed voice write may finish after navigation. Keep its saved ID
+			// for final patches without adopting the chat or mutating a new draft.
+			if (duplexSignal?.aborted) return createdChat.id;
+			draftTaskId = null;
+			// Duplex preserves machine context but runs no tools or terminal commands.
+			if (!duplexSignal && !Object.values(_history.messages).some((message) => message.role === 'assistant')) {
 				// A refused first message leaves no chat behind.
 				await initializeMachineDirectory(createdChat.id, context).catch(async (error) => {
 					if (await deleteChatById(getAccessToken(), createdChat.id).catch(() => null)) throw error;
@@ -6398,7 +6498,7 @@
 			_chatId = isTemporaryChatId(_chatId) ? _chatId : createTemporaryChatId($socket?.id);
 			await chatId.set(_chatId);
 		}
-		await initializeMachineDirectory(_chatId, context);
+		if (!duplexSignal) await initializeMachineDirectory(_chatId, context);
 		await tick();
 
 		return _chatId;

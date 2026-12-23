@@ -1,5 +1,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import { AUDIO_API_BASE_URL } from '$lib/constants';
+import { DuplexCall } from './duplex';
+import { DuplexHistory, duplexHistory, type DuplexChat } from './duplex-history';
 
 export type BridgeSubmission = {
 	status: 'submitted' | 'deferred' | 'rejected';
@@ -33,7 +35,8 @@ type VoiceTurn = {
 	approval: boolean;
 };
 type Options = {
-	context: () => CallContext;
+	context: (includeMessages?: boolean) => CallContext;
+	duplexChat: () => DuplexChat;
 	addMessage: (role: string, text: string, voice: any, parentId?: string) => Promise<string>;
 	submit: (text: string, options: any) => Promise<BridgeSubmission>;
 	stop: (messageId: string) => Promise<void>;
@@ -95,6 +98,8 @@ export class RealtimeCall {
 	private stream?: MediaStream;
 	private source?: MediaStreamAudioSourceNode;
 	private audio?: AudioWorkletNode;
+	private duplex?: DuplexCall;
+	private directChat?: DuplexChat;
 	private timer?: ReturnType<typeof setInterval>;
 	private session = 0;
 	private callId = '';
@@ -133,6 +138,10 @@ export class RealtimeCall {
 
 	constructor(private options: Options) {}
 
+	ownsDuplex(callId: string) {
+		return !!this.duplex && this.callId === callId;
+	}
+
 	async connect(token: string) {
 		if (this.connected || this.connecting) return;
 		this.error = '';
@@ -141,7 +150,7 @@ export class RealtimeCall {
 		const session = ++this.session;
 		this.callId = uuidv4();
 		try {
-			const context = this.options.context();
+			const context = this.options.context(false);
 			this.token = token;
 			this.configuration = JSON.stringify([
 				context.modelId,
@@ -173,7 +182,9 @@ export class RealtimeCall {
 			this.source = this.context.createMediaStreamSource(stream);
 			this.source.connect(this.audio);
 			this.audio.connect(this.context.destination);
-			this.audio.port.onmessage = ({ data }) => this.audioEvent(data);
+			this.audio.port.onmessage = ({ data }) => {
+				if (session === this.session && !this.directChat) this.audioEvent(data);
+			};
 			const url = new URL(`${AUDIO_API_BASE_URL}/realtime`, location.href);
 			url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
 			const ws = new WebSocket(url);
@@ -185,6 +196,7 @@ export class RealtimeCall {
 					type: 'auth',
 					...(token && { token }),
 					call_id: this.callId,
+					duplex_version: 1,
 					input_audio_retention_version: 1,
 					chat_id: context.chatId,
 					model_id: context.modelId,
@@ -198,7 +210,9 @@ export class RealtimeCall {
 					this.fail('Invalid voice event. The call has ended.');
 				}
 			};
-			ws.onerror = () => this.fail('Voice connection failed.');
+			ws.onerror = () => {
+				if (session === this.session) this.fail('Voice connection failed.');
+			};
 			ws.onclose = () => {
 				if (session === this.session) this.fail('Voice connection closed.');
 			};
@@ -220,10 +234,60 @@ export class RealtimeCall {
 		if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(event));
 	}
 
+	private async prepareDuplex() {
+		const session = this.session;
+		const context = this.context!;
+		try {
+			const chat = this.options.duplexChat();
+			this.directChat = chat;
+			this.source?.disconnect();
+			this.audio?.disconnect();
+			this.audio?.port.close();
+			await context.audioWorklet.addModule(new URL('./duplex-audio.js', import.meta.url));
+			if (session !== this.session) return;
+			const latency = (context.baseLatency ?? 0) + (context.outputLatency ?? 0);
+			this.audio = new AudioWorkletNode(context, 'duplex-audio', {
+				outputChannelCount: [1],
+				processorOptions: { latency: Math.ceil(latency * context.sampleRate) }
+			});
+			this.source?.connect(this.audio);
+			this.audio.connect(context.destination);
+			this.audio.port.onmessage = ({ data }) => {
+				if (session === this.session && this.duplex) this.audioEvent(data);
+			};
+			this.send({
+				type: 'bridge.duplex.history',
+				call_id: this.callId,
+				messages: duplexHistory(chat.messages)
+			});
+		} catch {
+			if (session === this.session) this.fail('Could not initialize Duplex audio and history.');
+		}
+	}
+
+	private startDuplex(event: any) {
+		if (!this.directChat || !event.session_id) throw new Error('Missing Duplex handshake');
+		const session = this.session;
+		const socket = this.ws!;
+		const send = (message: any) => {
+			if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+		};
+		const history = new DuplexHistory(
+			this.directChat, this.callId, event.session_id, this.model,
+			(message) => {
+				if (this.compactInputAudio) send(message);
+			},
+			() => {
+				if (session === this.session) this.fail('Could not save the Duplex conversation.');
+			}
+		);
+		this.duplex = new DuplexCall(history, this.audio!.port, send, this.options.error);
+	}
+
 	private audioEvent(data: any) {
 		if (data.type === 'input' && this.connected && !this.muted) {
-			// PCM expands by 4/3 in JSON base64; one second is 64 KB on the wire.
-			if ((this.ws?.bufferedAmount ?? 0) > 64000) {
+			// PCM expands by 4/3 in JSON base64. Bound both modes to about one second.
+			if ((this.ws?.bufferedAmount ?? 0) > (this.duplex ? 43000 : 64000)) {
 				this.fail('Microphone connection is more than one second behind.');
 				return;
 			}
@@ -232,6 +296,15 @@ export class RealtimeCall {
 				audio: btoa(String.fromCharCode(...new Uint8Array(data.pcm)))
 			});
 		} else if (data.type === 'playback') {
+			if (this.duplex) {
+				this.duplex.progress(data);
+				this.speaking = this.duplex.speaking;
+				this.playbackActive = data.progress.length > 0;
+				this.inputLevel = this.muted ? 0 : data.inputLevel;
+				this.outputLevel = data.outputLevel;
+				this.options.change();
+				return;
+			}
 			// Ignore reports queued before an interruption cleared the audio.
 			if ((data.clearId ?? 0) < this.clearId) return;
 			const playbackActive = !!data.playbackActive;
@@ -298,6 +371,7 @@ export class RealtimeCall {
 	}
 
 	private flush() {
+		if (this.directChat) return;
 		if (
 			!this.connected ||
 			this.inputAudioBlocked ||
@@ -323,18 +397,21 @@ export class RealtimeCall {
 	}
 
 	syncModel() {
+		// The selected model authorizes the socket and may override its voice.
+		// Changing it requires fresh authorization, not chat-model inference.
 		if (
 			!this.connected ||
-			this.receivingSpeech ||
-			this.savingHistory ||
-			this.working ||
-			this.speaking ||
-			this.activeResponse ||
-			this.responseRequested ||
-			this.commands.length
+			(!this.duplex &&
+				(this.receivingSpeech ||
+					this.savingHistory ||
+					this.working ||
+					this.speaking ||
+					this.activeResponse ||
+					this.responseRequested ||
+					this.commands.length))
 		)
 			return;
-		const context = this.options.context();
+		const context = this.options.context(false);
 		if (
 			this.configuration !==
 			JSON.stringify([context.modelId, context.machineId, context.voiceModel, context.voice])
@@ -346,7 +423,7 @@ export class RealtimeCall {
 	}
 
 	private syncContext() {
-		if (!this.connected) return;
+		if (!this.connected || this.directChat) return;
 		// Replace the bounded snapshot, so streaming answers and task status cannot go stale.
 		let budget = 64000;
 		const selected = this.options
@@ -405,6 +482,11 @@ export class RealtimeCall {
 	private event(event: any) {
 		const type = event.type;
 		if (type === 'bridge.error') {
+			if (event.code === 'duplex_sync' && this.duplex) {
+				this.duplex.clearRequests();
+				this.speaking = this.duplex.speaking;
+				this.options.change();
+			}
 			if (event.code === 'input_audio_sync' && this.compactInputAudio) {
 				this.inputAudioBlocked = true;
 				this.responseRequested = this.cancelRequested = false;
@@ -429,6 +511,19 @@ export class RealtimeCall {
 			this.lastPong = Date.now();
 			return;
 		}
+		if (type === 'bridge.duplex.history') {
+			if (event.call_id !== this.callId || this.directChat || this.connected)
+				throw new Error('Unexpected Duplex handshake');
+			void this.prepareDuplex();
+			return;
+		}
+		if (this.duplex) {
+			this.duplex.event(event);
+			this.speaking = this.duplex.speaking;
+			this.userSpeaking = !this.muted && this.duplex.userSpeaking;
+			this.options.change();
+			return;
+		}
 		if (type === 'bridge.ready') {
 			if (event.sample_rate !== 24000) throw new Error('Wrong sample rate');
 			this.model = event.model;
@@ -440,6 +535,8 @@ export class RealtimeCall {
 			)
 				throw new Error('Invalid input audio retention count. Update the server and frontend.');
 			this.inputAudioRetentionCount = event.input_audio_retention_count;
+			if (event.duplex) this.startDuplex(event);
+			else if (this.directChat) throw new Error('Unexpected Turn fallback');
 			this.connected = true;
 			this.connecting = false;
 			this.syncContext();
@@ -506,7 +603,9 @@ export class RealtimeCall {
 							this.enqueue({ type: 'bridge.respond', item_id: event.item_id });
 					}
 				})
-				.catch(() => this.fail('Could not save the spoken message.'));
+				.catch(() => {
+					if (session === this.session) this.fail('Could not save the spoken message.');
+				});
 		} else if (type === 'response.created') {
 			this.responseRequested = false;
 			this.dispatchId = '';
@@ -627,6 +726,7 @@ export class RealtimeCall {
 						const previous = this.pending;
 						previous.finished = true;
 						await this.options.stop(previous.assistantId!);
+						if (session !== this.session) return;
 						this.result(previous, 'cancelled', 'Superseded by a new request.', false);
 						await this.options.saveVoice(previous.assistantId!, { superseded: true });
 					}
@@ -655,9 +755,10 @@ export class RealtimeCall {
 					this.saveSpeech(response);
 					this.update();
 				})
-				.catch(() =>
-					this.fail('Could not submit or stop the selected chat model. Review the request in chat.')
-				);
+				.catch(() => {
+					if (session === this.session)
+						this.fail('Could not submit or stop the selected chat model. Review the request in chat.');
+				});
 		} else if (type === 'response.done') {
 			if (this.activeResponse === event.response.id) this.activeResponse = '';
 			this.responseRequested = false;
@@ -689,6 +790,7 @@ export class RealtimeCall {
 	}
 
 	update() {
+		if (this.directChat) return;
 		this.syncContext();
 		const turn = this.pending;
 		if (!turn?.assistantId || turn.finished || !this.connected) return;
@@ -756,18 +858,20 @@ export class RealtimeCall {
 			model: this.model,
 			speech
 		};
-		const savedChatId = this.options.context().chatId;
+		const savedChatId = this.options.context(false).chatId;
 		this.savingHistory++;
 		this.metadata = this.metadata
 			.then(async () => {
-				if (savedChatId !== this.options.context().chatId) return;
+				if (savedChatId !== this.options.context(false).chatId || this.directChat) return;
 				if (turn?.assistantId) await this.options.saveVoice(turn.assistantId, metadata);
 				else if (!response.messageId) {
+					const parent = input ? await input.userId : undefined;
+					if (savedChatId !== this.options.context(false).chatId || this.directChat) return;
 					response.messageId = await this.options.addMessage(
 						'assistant',
 						speech.map((item) => item.transcript).join('\n'),
 						metadata,
-						input ? await input.userId : undefined
+						parent
 					);
 				} else await this.options.saveVoice(response.messageId, metadata);
 			})
@@ -780,6 +884,12 @@ export class RealtimeCall {
 	}
 
 	stopSpeaking() {
+		if (this.duplex) {
+			this.duplex.stop();
+			this.speaking = this.duplex.speaking;
+			this.options.change();
+			return;
+		}
 		this.animationInterruption++;
 		if (this.responseRequested) this.cancelRequested = true;
 		if (this.compactInputAudio && this.responseRequested && this.dispatchId)
@@ -812,19 +922,21 @@ export class RealtimeCall {
 	}
 
 	async stopBackend() {
+		const session = this.session;
 		const turn = this.pending;
 		if (!turn?.assistantId || turn.finished) return;
 		turn.finished = true;
 		try {
 			await this.options.stop(turn.assistantId);
-			if (this.connected)
+			if (session === this.session && this.connected)
 				this.result(
 					turn,
 					'cancelled',
 					'The backend request was cancelled. Completed actions have not been undone.'
 				);
 		} catch {
-			this.fail('Backend cancellation was not confirmed. Review the request in chat.');
+			if (session === this.session)
+				this.fail('Backend cancellation was not confirmed. Review the request in chat.');
 		}
 	}
 
@@ -834,13 +946,14 @@ export class RealtimeCall {
 			this.inputLevel = 0;
 			this.userSpeaking = false;
 			this.receivingSpeech = '';
+			this.duplex?.clearSpeech();
 			this.audio?.port.postMessage({ type: 'pause', paused: false });
 		}
 		this.stream?.getAudioTracks().forEach((track) => {
 			track.enabled = !this.muted;
 		});
 		this.audio?.port.postMessage({ type: 'capture', enabled: this.connected && !this.muted });
-		if (this.muted) {
+		if (this.muted && this.connected) {
 			this.send({ type: 'input_audio_buffer.clear' });
 			this.flush();
 		}
@@ -854,29 +967,41 @@ export class RealtimeCall {
 	}
 
 	end() {
-		if (this.connected) {
+		const socket = this.ws;
+		const audio = this.audio;
+		const context = this.context;
+		const close = () => {
+			if (audio) {
+				audio.port.onmessage = null;
+				audio.disconnect();
+				audio.port.close();
+			}
+			void context?.close();
+			socket?.close();
+		};
+		const draining = !!this.duplex;
+		if (this.duplex) {
+			this.duplex.end(close);
+			this.duplex = undefined;
+		} else if (this.connected) {
 			this.stopSpeaking();
 			for (const response of this.responses.values()) {
 				if (!response.done) this.saveSpeech(response);
 			}
 		}
+		this.directChat = undefined;
 		++this.session;
 		clearInterval(this.timer);
 		if (this.ws) {
+			this.ws.onopen = null;
 			this.ws.onclose = null;
 			this.ws.onerror = null;
 			this.ws.onmessage = null;
-			this.ws.close();
 		}
 		this.ws = undefined;
 		this.stream?.getTracks().forEach((track) => track.stop());
 		this.source?.disconnect();
-		if (this.audio) {
-			this.audio.port.onmessage = null;
-			this.audio.disconnect();
-			this.audio.port.close();
-		}
-		void this.context?.close();
+		if (!draining) close();
 		this.context = undefined;
 		this.audio = undefined;
 		this.connected = this.connecting = this.speaking = this.working = this.approval = false;

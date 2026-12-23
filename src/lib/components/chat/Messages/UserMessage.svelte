@@ -376,6 +376,12 @@
 				<ProcessResultRow content={message.content} />
 			{:else if isInternalMessage(message)}
 				<SubagentResultRow content={message.content} />
+			{:else if !message.content && message.meta?.voice?.duplex && message.meta.voice.transcription !== 'pending'}
+				<span class="text-sm text-base-500 italic">
+					{message.meta.voice.transcription === 'empty'
+						? $i18n.t('No speech recognized')
+						: $i18n.t('Transcription unavailable')}
+				</span>
 			{:else if message.content !== ''}
 				<div class="w-full">
 					<div

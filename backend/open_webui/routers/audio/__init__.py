@@ -97,6 +97,7 @@ TTS_CONFIG_KEYS = {
 
 REALTIME_CONFIG_KEYS = {
     'ENABLED': 'audio.realtime.enabled',
+    'DUPLEX_ENABLED': 'audio.realtime.duplex_enabled',
     'INPUT_AUDIO_RETENTION_COUNT': 'audio.realtime.input_audio_retention_count',
     'PROVIDER': 'audio.realtime.provider',
     'AUTH_TYPE': 'audio.realtime.auth_type',
@@ -309,6 +310,7 @@ class STTConfigForm(BaseModel):
 
 class RealtimeConfigForm(BaseModel):
     ENABLED: bool = False
+    DUPLEX_ENABLED: bool = Field(default=False, strict=True)
     INPUT_AUDIO_RETENTION_COUNT: int = Field(default=0, strict=True, ge=0, le=4096)
     PROVIDER: Literal['openai', 'azure'] = 'openai'
     AUTH_TYPE: Literal['api_key', 'microsoft_entra_id'] = 'api_key'

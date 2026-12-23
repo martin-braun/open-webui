@@ -42,6 +42,7 @@
 	// $i18n.t('OpenAI API Base URL');
 	let realtime: RealtimeConfig & { REALTIME_CALL_PROMPT_TEMPLATE: string } = {
 		ENABLED: false,
+		DUPLEX_ENABLED: false,
 		INPUT_AUDIO_RETENTION_COUNT: 0,
 		PROVIDER: 'openai',
 		AUTH_TYPE: 'api_key',
@@ -96,6 +97,8 @@
 	$: dirty = getChangedKeys(savedConfig, settings).length > 0;
 	$: settings = {
 		AUDIO_REALTIME_ENABLED: realtime.ENABLED,
+		AUDIO_REALTIME_DUPLEX_ENABLED: realtime.DUPLEX_ENABLED,
+		AUDIO_REALTIME_INPUT_AUDIO_RETENTION_COUNT: realtime.INPUT_AUDIO_RETENTION_COUNT,
 		AUDIO_REALTIME_PROVIDER: realtime.PROVIDER,
 		AUDIO_REALTIME_AUTH_TYPE: realtime.AUTH_TYPE,
 		AUDIO_REALTIME_OPENAI_API_BASE_URL: realtime.OPENAI_API_BASE_URL,
@@ -138,6 +141,8 @@
 	};
 	$: settingLabels = {
 		AUDIO_REALTIME_ENABLED: $i18n.t('Call mode'),
+		AUDIO_REALTIME_DUPLEX_ENABLED: $i18n.t('settings.audio.realtime.duplex'),
+		AUDIO_REALTIME_INPUT_AUDIO_RETENTION_COUNT: $i18n.t('Input Audio Retirement Threshold'),
 		AUDIO_REALTIME_PROVIDER: $i18n.t('Provider'),
 		AUDIO_REALTIME_AUTH_TYPE: $i18n.t('Authentication'),
 		AUDIO_REALTIME_OPENAI_API_BASE_URL: $i18n.t(
@@ -381,6 +386,7 @@
 			realtime = {
 				...realtime,
 				...res.realtime,
+				DUPLEX_ENABLED: res.realtime?.DUPLEX_ENABLED ?? false,
 				INPUT_AUDIO_RETENTION_COUNT: res.realtime?.INPUT_AUDIO_RETENTION_COUNT ?? 0,
 				REALTIME_CALL_PROMPT_TEMPLATE: res.realtime?.REALTIME_CALL_PROMPT_TEMPLATE ?? ''
 			};
@@ -450,6 +456,11 @@
 						<option value="azure">{$i18n.t('Azure OpenAI')}</option>
 					</SettingsSelect>
 				</AdminSettingRow>
+				{#if realtime.PROVIDER === 'openai'}
+					<AdminSettingRow label={$i18n.t('settings.audio.realtime.duplex')} let:labelId>
+						<Switch bind:state={realtime.DUPLEX_ENABLED} ariaLabelledbyId={labelId} />
+					</AdminSettingRow>
+				{/if}
 				{#if realtime.PROVIDER === 'azure'}
 					<AdminSettingRow
 						label={$i18n.t('Authentication')}

@@ -1686,6 +1686,7 @@ AUDIO_TTS_VOICE = os.getenv('AUDIO_TTS_VOICE', 'alloy')
 REALTIME_TTS_PROMPT_TEMPLATE = os.getenv('REALTIME_TTS_PROMPT_TEMPLATE')
 
 AUDIO_REALTIME_ENABLED = os.getenv('AUDIO_REALTIME_ENABLED', 'False').lower() == 'true'
+AUDIO_REALTIME_DUPLEX_ENABLED = os.getenv('AUDIO_REALTIME_DUPLEX_ENABLED', 'False').lower() == 'true'
 _input_audio_retention_count = os.getenv('AUDIO_REALTIME_INPUT_AUDIO_RETENTION_COUNT')
 if _input_audio_retention_count is None:
     # The old environment flag is only a fallback, never a second policy.
@@ -3418,6 +3419,7 @@ DEFAULT_CONFIG = {
     'audio.tts.openai.params': AUDIO_TTS_OPENAI_PARAMS,
     'audio.tts.api_key': AUDIO_TTS_API_KEY,
     'audio.realtime.enabled': AUDIO_REALTIME_ENABLED,
+    'audio.realtime.duplex_enabled': AUDIO_REALTIME_DUPLEX_ENABLED,
     'audio.realtime.input_audio_retention_count': AUDIO_REALTIME_INPUT_AUDIO_RETENTION_COUNT,
     'audio.realtime.provider': AUDIO_REALTIME_PROVIDER,
     'audio.realtime.auth_type': AUDIO_REALTIME_AUTH_TYPE,
