@@ -184,6 +184,7 @@ class BrowserRefreshForm(BaseModel):
     request_id: UUID
     proof: BrowserProof | None = None
     socket_id: str | None = Field(default=None, min_length=1, max_length=128)
+    realtime_call_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 @router.post('/refresh/browser')
@@ -196,7 +197,12 @@ async def refresh_browser(form: BrowserRefreshForm, request: Request, response: 
     # Every page load renews, so limit each session rather than a shared address.
     await throttle(request, (decode_token(token) or {}).get('sid'))
     result = await rotate_session(
-        token, form.request_id, browser=True, browser_proof=form.proof, socket_id=form.socket_id
+        token,
+        form.request_id,
+        browser=True,
+        browser_proof=form.proof,
+        socket_id=form.socket_id,
+        realtime_call_id=form.realtime_call_id,
     )
     set_browser_cookies(request, response, result)
     return {'expires_at': result['expires_at']}

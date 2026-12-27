@@ -7,7 +7,7 @@ from typing import Any, Literal, Optional
 import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Request
 from mcp.shared.auth import OAuthMetadata
-from open_webui.config import BannerModel
+from open_webui.config import BannerModel, duplex_frame_ms, duplex_output_rate
 from open_webui.env import (
     AIOHTTP_CLIENT_SESSION_SSL,
     AIOHTTP_CLIENT_TIMEOUT,
@@ -115,6 +115,17 @@ class ImportConfigForm(BaseModel):
 async def import_config(request: Request, form_data: ImportConfigForm, user=Depends(get_admin_user)):
     from open_webui.utils.mfa import update_mfa_config
 
+    # Bulk imports bypass the audio settings form.
+    if 'audio.realtime.duplex_input_frame_ms' in form_data.config:
+        try:
+            duplex_frame_ms.validate_python(form_data.config['audio.realtime.duplex_input_frame_ms'])
+        except ValueError:
+            raise HTTPException(422, 'Invalid Duplex microphone frame duration') from None
+    if 'audio.realtime.duplex_output_sample_rate' in form_data.config:
+        try:
+            duplex_output_rate.validate_python(form_data.config['audio.realtime.duplex_output_sample_rate'])
+        except ValueError:
+            raise HTTPException(422, 'Invalid Duplex audio quality') from None
     await update_mfa_config(request, form_data.config)
     if 'tool_server.connections' in form_data.config:
         await set_tool_servers(request)

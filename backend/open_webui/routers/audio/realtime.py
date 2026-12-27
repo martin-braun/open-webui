@@ -14,6 +14,7 @@ from open_webui.env import AIOHTTP_CLIENT_SESSION_SSL, BYPASS_MODEL_ACCESS_CONTR
 from open_webui.models.chats import Chats
 from open_webui.models.config import Config
 from open_webui.models.models import ModelVoice
+from open_webui.routers.audio.duplex import DuplexProtocol, DuplexSyncError
 from open_webui.utils.access_control import get_model_info, has_permission
 from open_webui.utils.auth import get_verified_user_by_token
 from open_webui.utils.headers import get_microsoft_entra_id_access_token, include_user_info_headers
@@ -21,7 +22,7 @@ from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.machines import machine_id_of
 from open_webui.utils.models import check_model_access, get_all_models
 from open_webui.utils.session_pool import get_session
-from open_webui.utils.sessions import socket_token
+from open_webui.utils.sessions import refresh_socket_token, socket_token
 from open_webui.utils.voice_avatar import avatar_animation_tools
 
 router = APIRouter()
@@ -310,7 +311,7 @@ class CallProtocol:
         raise ValueError('Unsupported call command')
 
 
-async def _get_realtime_connection(config: dict) -> tuple[str, dict[str, str]]:
+async def _get_realtime_connection(config: dict, duplex=False) -> tuple[str, dict[str, str]]:
     provider = config.get('audio.realtime.provider', 'openai')
     auth_type = config.get('audio.realtime.auth_type', 'api_key')
     if provider not in {'openai', 'azure'} or auth_type not in {'api_key', 'microsoft_entra_id'}:
@@ -338,7 +339,7 @@ async def _get_realtime_connection(config: dict) -> tuple[str, dict[str, str]]:
             'wss' if url.scheme == 'https' else 'ws',
             url.netloc,
             url.path.rstrip('/') + '/realtime',
-            urlencode({'model': model}),
+            'duplex=1' if duplex else urlencode({'model': model}),
             '',
         )
     )
@@ -363,6 +364,7 @@ async def _get_realtime_connection(config: dict) -> tuple[str, dict[str, str]]:
 async def realtime_call(ws: WebSocket):
     await ws.accept()
     upstream = None
+    duplex = None
     tasks = []
     user = None
     try:
@@ -382,6 +384,9 @@ async def realtime_call(ws: WebSocket):
             raise ValueError('Authentication expired or invalid')
         config = await Config.get_many(
             'audio.realtime.enabled',
+            'audio.realtime.duplex_enabled',
+            'audio.realtime.duplex_input_frame_ms',
+            'audio.realtime.duplex_output_sample_rate',
             'audio.realtime.provider',
             'audio.realtime.auth_type',
             'audio.realtime.openai.api_base_url',
@@ -441,17 +446,37 @@ async def realtime_call(ws: WebSocket):
                 await check_model_access(user, model, model_info=model_info)
             except Exception:
                 raise ValueError('Chat model access denied') from None
-        protocol = CallProtocol(
-            model_info.meta.voice_avatar.gestures if model_info and model_info.meta.voice_avatar else ()
-        )
+        call_id = auth.get('call_id')
+        if (
+            config.get('audio.realtime.provider', 'openai') == 'openai'
+            and config.get('audio.realtime.duplex_enabled') is True
+        ):
+            duplex = DuplexProtocol(
+                auth, config['audio.realtime.duplex_input_frame_ms'], config['audio.realtime.duplex_output_sample_rate']
+            )
+        else:
+            protocol = CallProtocol(
+                model_info.meta.voice_avatar.gestures if model_info and model_info.meta.voice_avatar else ()
+            )
         override = ModelVoice.model_validate((model_info.meta.model_dump().get('voice') if model_info else None) or {})
         voice_model = config.get('audio.realtime.model')
         voice = override.voice or config.get('audio.realtime.voice')
         if not voice_model or not voice or not config.get('audio.realtime.transcription_model'):
             raise ValueError('Configure the Realtime model, voice, and transcription model')
+        audio_input = {
+            'format': {'type': 'audio/pcm', 'rate': 24000},
+            'transcription': {'model': config['audio.realtime.transcription_model']},
+            # Wait for finalized transcription so every function has an input identity.
+            'turn_detection': {
+                'type': 'server_vad',
+                'interrupt_response': False,
+                'create_response': False,
+            },
+            **(config.get('audio.realtime.input_params') or {}),
+        }
         async with asyncio.timeout(30):
             async with asyncio.timeout(15):
-                ws_url, headers = await _get_realtime_connection(config)
+                ws_url, headers = await _get_realtime_connection(config, duplex is not None)
                 if ENABLE_FORWARD_USER_INFO_HEADERS:
                     headers = include_user_info_headers(headers, user)
                 session = await get_session()
@@ -468,51 +493,97 @@ async def realtime_call(ws: WebSocket):
                         raise ValueError(
                             'Realtime provider authentication rejected. Check the credentials and access.'
                         ) from None
+                    if duplex:
+                        raise ValueError('Provider rejected native Duplex. Check the Realtime endpoint.') from None
                     if exc.status == 404:
                         raise ValueError(
                             'Realtime endpoint not found. Check the API base URL and deployment name.'
                         ) from None
                     raise
-            event = await upstream.receive_json()
-            if event.get('type') != 'session.created':
-                raise ValueError('Provider did not create a voice session')
-            await upstream.send_json(
-                {
-                    'type': 'session.update',
-                    'session': {
-                        'type': 'realtime',
-                        'output_modalities': ['audio'],
-                        'instructions': (
-                            (config.get('audio.realtime.prompt_template') or DEFAULT_REALTIME_CALL_PROMPT_TEMPLATE)
-                            + (AVATAR_CALL_INSTRUCTIONS if protocol.animation_tools else '')
-                        ),
-                        'audio': {
-                            'input': {
-                                'format': {'type': 'audio/pcm', 'rate': 24000},
-                                'transcription': {'model': config['audio.realtime.transcription_model']},
-                                # Wait for the finalized transcript before requesting a response. This gives
-                                # every function call an unambiguous input_item_id, even during barge-in.
-                                'turn_detection': {
-                                    'type': 'server_vad',
-                                    # The client pauses playback until speech is confirmed.
-                                    'interrupt_response': False,
-                                    'create_response': False,
-                                },
-                                **(config.get('audio.realtime.input_params') or {}),
+            if duplex:
+                await duplex.open(upstream, ws, config, voice)
+            else:
+                event = await upstream.receive_json()
+                if event.get('type') != 'session.created':
+                    raise ValueError('Provider did not create a voice session')
+                await upstream.send_json(
+                    {
+                        'type': 'session.update',
+                        'session': {
+                            'type': 'realtime',
+                            'output_modalities': ['audio'],
+                            'instructions': (
+                                (config.get('audio.realtime.prompt_template') or DEFAULT_REALTIME_CALL_PROMPT_TEMPLATE)
+                                + (AVATAR_CALL_INSTRUCTIONS if protocol.animation_tools else '')
+                            ),
+                            'audio': {
+                                'input': audio_input,
+                                'output': {'format': {'type': 'audio/pcm', 'rate': 24000}, 'voice': voice},
                             },
-                            'output': {'format': {'type': 'audio/pcm', 'rate': 24000}, 'voice': voice},
+                            'tools': [CHAT_TOOL, *protocol.animation_tools],
+                            'tool_choice': 'auto',
                         },
-                        'tools': [CHAT_TOOL, *protocol.animation_tools],
-                        'tool_choice': 'auto',
-                    },
+                    }
+                )
+                event = await upstream.receive_json()
+                if event.get('type') != 'session.updated':
+                    raise ValueError(
+                        'Provider rejected voice configuration. Check model, voice, and transcription model.'
+                    )
+        await ws.send_json(
+            {
+                'type': 'bridge.ready',
+                'model': voice_model,
+                'voice': voice,
+                'sample_rate': duplex.output_rate if duplex else 24000,
+                **({'duplex': True, 'session_id': duplex.session_id, **duplex.audio_config} if duplex else {}),
+            }
+        )
+        writer_lock = asyncio.Lock()
+        auth_lock = asyncio.Lock()
+
+        async def send_provider(event):
+            async with asyncio.timeout(5):
+                await upstream.send_json(event)
+
+        async def send_client(event):
+            async with asyncio.timeout(5):
+                await ws.send_json(event)
+
+        async def block_duplex(error):
+            if duplex.blocked:
+                return
+            duplex.blocked = True
+            for item_id in duplex.pending:
+                duplex.inputs[item_id].state = 'failed'
+            duplex.pending.clear()
+            await send_client(
+                {
+                    'type': 'bridge.error',
+                    'fatal': False,
+                    'code': 'duplex_sync',
+                    'message': f'{error} Responses paused. End the call and start a new one.',
                 }
             )
-            event = await upstream.receive_json()
-            if event.get('type') != 'session.updated':
-                raise ValueError('Provider rejected voice configuration. Check model, voice, and transcription model.')
-        await ws.send_json({'type': 'bridge.ready', 'model': voice_model, 'voice': voice, 'sample_rate': 24000})
+
+        async def pump_duplex():
+            try:
+                command = duplex.pump()
+            except DuplexSyncError as error:
+                await block_duplex(error)
+                return
+            if command:
+                await send_provider(command)
+                await send_client({'type': 'bridge.duplex.request', 'input_item_id': duplex.creating})
+
+        async def duplex_clock():
+            while True:
+                await asyncio.sleep(1)
+                async with writer_lock:
+                    await pump_duplex()
 
         async def client_events():
+            nonlocal token
             while True:
                 raw = await ws.receive_text()
                 if len(raw.encode()) > MAX_EVENT_BYTES:
@@ -521,20 +592,48 @@ async def realtime_call(ws: WebSocket):
                 if event == {'type': 'bridge.ping'}:
                     await ws.send_json({'type': 'bridge.pong'})
                     continue
+                if isinstance(event, dict) and event.get('type') == 'bridge.session.refresh':
+                    request_id = event.get('request_id')
+                    if (
+                        not via_cookie
+                        or not isinstance(call_id, str)
+                        or not 0 < len(call_id) <= 128
+                        or set(event) != {'type', 'request_id', 'call_id'}
+                        or event['call_id'] != call_id
+                        or not isinstance(request_id, str)
+                        or len(request_id) != 36
+                    ):
+                        continue
+                    # Serialize with the expiry check, never with provider audio writes.
+                    async with auth_lock:
+                        renewed = await refresh_socket_token(call_id, token, request_id, realtime=True)
+                        current = await get_verified_user_by_token(renewed, via_cookie=True) if renewed else None
+                        if not current or current.id != user.id:
+                            continue
+                        token = renewed
+                    await send_client({'type': 'bridge.session.refreshed', 'request_id': request_id})
+                    continue
+                if duplex:
+                    if not isinstance(event, dict):
+                        raise ValueError('Invalid Duplex command')
+                    async with writer_lock:
+                        for item in duplex.command(event):
+                            await send_provider(item)
+                        await pump_duplex()
+                    continue
                 try:
                     command = protocol.command(event)
                 except (ValueError, TypeError):
                     if not isinstance(event, dict) or event.get('type') != 'conversation.item.truncate':
                         raise
-                    await ws.send_json(
+                    await send_client(
                         {'type': 'bridge.error', 'message': 'Invalid audio truncation request', 'fatal': False}
                     )
                     continue
                 if event['type'] == 'bridge.result':
                     protocol.requested.add(f'result:{event["call_id"]}')
                 for item in command if isinstance(command, list) else [command]:
-                    async with asyncio.timeout(5):
-                        await upstream.send_json(item)
+                    await send_provider(item)
 
         async def provider_events():
             async for message in upstream:
@@ -544,6 +643,19 @@ async def realtime_call(ws: WebSocket):
                 if not isinstance(event, dict):
                     raise ValueError('Invalid provider event')
                 kind = event.get('type', '')
+                if duplex:
+                    async with writer_lock:
+                        try:
+                            forwarded, commands = duplex.observe(event)
+                        except DuplexSyncError as error:
+                            await block_duplex(error)
+                            continue
+                        for command in commands:
+                            await send_provider(command)
+                        for outgoing in forwarded:
+                            await send_client(outgoing)
+                        await pump_duplex()
+                    continue
                 if kind == 'error' and event.get('error', {}).get('code') == 'response_cancel_not_active':
                     continue  # Server VAD may finish cancellation before our explicit cancel arrives.
                 if kind == 'error':
@@ -551,19 +663,17 @@ async def realtime_call(ws: WebSocket):
                     raise ValueError('Voice provider rejected a request')
                 command = protocol.observe(event)
                 if command:
-                    # Clean up before the client can request another response.
-                    async with asyncio.timeout(5):
-                        await upstream.send_json(command)
+                    await send_provider(command)
                 if kind.startswith(('response.', 'conversation.item.', 'input_audio_buffer.')):
-                    async with asyncio.timeout(5):
-                        await ws.send_json(event)
+                    await send_client(event)
             raise ValueError('Voice provider connection closed')
 
         async def check_auth():
             # Also limits a call to the provider's one-hour session lifetime.
             for _ in range(60):
                 await asyncio.sleep(60)
-                current = await get_verified_user_by_token(token, via_cookie=via_cookie)
+                async with auth_lock:
+                    current = await get_verified_user_by_token(token, via_cookie=via_cookie)
                 if not current or not await Config.get('audio.realtime.enabled'):
                     raise ValueError('Call authorization expired')
                 if current.role != 'admin' and not await has_permission(
@@ -573,6 +683,8 @@ async def realtime_call(ws: WebSocket):
             raise ValueError('Call session expired. Start a new call.')
 
         tasks = [asyncio.create_task(fn()) for fn in (client_events, provider_events, check_auth)]
+        if duplex:
+            tasks.append(asyncio.create_task(duplex_clock()))
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
@@ -598,6 +710,10 @@ async def realtime_call(ws: WebSocket):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         if upstream is not None:
+            if duplex and not upstream.closed:
+                with contextlib.suppress(Exception):
+                    async with asyncio.timeout(1):
+                        await upstream.send_json({'type': 'session.close'})
             await upstream.close()
         with contextlib.suppress(Exception):
             await ws.close()

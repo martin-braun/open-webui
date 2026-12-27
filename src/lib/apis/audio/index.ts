@@ -29,6 +29,9 @@ export const getAudioConfig = async (token: string) => {
 
 export type RealtimeConfig = {
 	ENABLED: boolean;
+	DUPLEX_ENABLED: boolean;
+	DUPLEX_INPUT_FRAME_MS: number;
+	DUPLEX_OUTPUT_SAMPLE_RATE: 16000 | 24000;
 	PROVIDER: 'openai' | 'azure';
 	AUTH_TYPE: 'api_key' | 'microsoft_entra_id';
 	OPENAI_API_BASE_URL: string;

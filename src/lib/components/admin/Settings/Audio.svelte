@@ -42,6 +42,9 @@
 	// $i18n.t('OpenAI API Base URL');
 	let realtime: RealtimeConfig & { REALTIME_CALL_PROMPT_TEMPLATE: string } = {
 		ENABLED: false,
+		DUPLEX_ENABLED: false,
+		DUPLEX_INPUT_FRAME_MS: 20,
+		DUPLEX_OUTPUT_SAMPLE_RATE: 16000,
 		PROVIDER: 'openai',
 		AUTH_TYPE: 'api_key',
 		OPENAI_API_BASE_URL: 'https://api.openai.com/v1',
@@ -95,6 +98,9 @@
 	$: dirty = getChangedKeys(savedConfig, settings).length > 0;
 	$: settings = {
 		AUDIO_REALTIME_ENABLED: realtime.ENABLED,
+		AUDIO_REALTIME_DUPLEX_ENABLED: realtime.DUPLEX_ENABLED,
+		AUDIO_REALTIME_DUPLEX_INPUT_FRAME_MS: realtime.DUPLEX_INPUT_FRAME_MS,
+		AUDIO_REALTIME_DUPLEX_OUTPUT_SAMPLE_RATE: realtime.DUPLEX_OUTPUT_SAMPLE_RATE,
 		AUDIO_REALTIME_PROVIDER: realtime.PROVIDER,
 		AUDIO_REALTIME_AUTH_TYPE: realtime.AUTH_TYPE,
 		AUDIO_REALTIME_OPENAI_API_BASE_URL: realtime.OPENAI_API_BASE_URL,
@@ -137,6 +143,9 @@
 	};
 	$: settingLabels = {
 		AUDIO_REALTIME_ENABLED: $i18n.t('Call mode'),
+		AUDIO_REALTIME_DUPLEX_ENABLED: $i18n.t('settings.audio.realtime.duplex'),
+		AUDIO_REALTIME_DUPLEX_INPUT_FRAME_MS: $i18n.t('settings.admin.audio.duplexInputFrame.label'),
+		AUDIO_REALTIME_DUPLEX_OUTPUT_SAMPLE_RATE: $i18n.t('settings.admin.audio.duplexQuality.label'),
 		AUDIO_REALTIME_PROVIDER: $i18n.t('Provider'),
 		AUDIO_REALTIME_AUTH_TYPE: $i18n.t('Authentication'),
 		AUDIO_REALTIME_OPENAI_API_BASE_URL: $i18n.t(
@@ -372,6 +381,7 @@
 			realtime = {
 				...realtime,
 				...res.realtime,
+				DUPLEX_ENABLED: res.realtime?.DUPLEX_ENABLED ?? false,
 				REALTIME_CALL_PROMPT_TEMPLATE: res.realtime?.REALTIME_CALL_PROMPT_TEMPLATE ?? ''
 			};
 			REALTIME_INPUT_PARAMS = res.realtime?.INPUT_PARAMS
@@ -440,6 +450,40 @@
 						<option value="azure">{$i18n.t('Azure OpenAI')}</option>
 					</SettingsSelect>
 				</AdminSettingRow>
+				{#if realtime.PROVIDER === 'openai'}
+					<AdminSettingRow label={$i18n.t('settings.audio.realtime.duplex')} let:labelId>
+						<Switch bind:state={realtime.DUPLEX_ENABLED} ariaLabelledbyId={labelId} />
+					</AdminSettingRow>
+					{#if realtime.DUPLEX_ENABLED}
+						<div class="grid grid-cols-[repeat(auto-fit,minmax(min(100%,17rem),1fr))] gap-4">
+							<div class="space-y-1">
+								<AdminSettingRow
+									label={$i18n.t('settings.admin.audio.duplexInputFrame.label')}
+									description={$i18n.t('settings.admin.audio.duplexInputFrame.description')}
+									let:labelId
+								>
+									<SettingsSelect id={`${labelId}-control`} bind:value={realtime.DUPLEX_INPUT_FRAME_MS}>
+										{#each [20, 40, 60, 80, 100, 120, 140, 160, 180, 200] as ms}
+											<option value={ms}>{$i18n.t('settings.admin.audio.duplexInputFrame.duration', { ms })}</option>
+										{/each}
+									</SettingsSelect>
+								</AdminSettingRow>
+							</div>
+							<div class="space-y-1">
+								<AdminSettingRow
+									label={$i18n.t('settings.admin.audio.duplexQuality.label')}
+									description={$i18n.t('settings.admin.audio.duplexQuality.description')}
+									let:labelId
+								>
+									<SettingsSelect id={`${labelId}-control`} bind:value={realtime.DUPLEX_OUTPUT_SAMPLE_RATE}>
+										<option value={16000}>{$i18n.t('settings.admin.audio.duplexQuality.standard')}</option>
+										<option value={24000}>{$i18n.t('settings.admin.audio.duplexQuality.high')}</option>
+									</SettingsSelect>
+								</AdminSettingRow>
+							</div>
+						</div>
+					{/if}
+				{/if}
 				{#if realtime.PROVIDER === 'azure'}
 					<AdminSettingRow
 						label={$i18n.t('Authentication')}
@@ -569,6 +613,7 @@
 					label={$i18n.t('settings.admin.audio.supportedMimeTypes.label')}
 					description={$i18n.t('settings.admin.audio.supportedMimeTypes.description')}
 					forId="stt-supported-mime-types"
+					className="[&>p]:mt-2"
 				>
 					<input
 						id="stt-supported-mime-types"

@@ -31,8 +31,12 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse
 from open_webui.config import (
+    AUDIO_REALTIME_DUPLEX_INPUT_FRAME_MS,
+    AUDIO_REALTIME_DUPLEX_OUTPUT_SAMPLE_RATE,
     CACHE_DIR,
     DEFAULT_REALTIME_TTS_PROMPT_TEMPLATE,
+    DuplexInputFrameMs,
+    DuplexOutputSampleRate,
     ELEVENLABS_API_BASE_URL,
     WHISPER_COMPUTE_TYPE,
     WHISPER_LANGUAGE,
@@ -97,6 +101,9 @@ TTS_CONFIG_KEYS = {
 
 REALTIME_CONFIG_KEYS = {
     'ENABLED': 'audio.realtime.enabled',
+    'DUPLEX_ENABLED': 'audio.realtime.duplex_enabled',
+    'DUPLEX_INPUT_FRAME_MS': 'audio.realtime.duplex_input_frame_ms',
+    'DUPLEX_OUTPUT_SAMPLE_RATE': 'audio.realtime.duplex_output_sample_rate',
     'PROVIDER': 'audio.realtime.provider',
     'AUTH_TYPE': 'audio.realtime.auth_type',
     'OPENAI_API_BASE_URL': 'audio.realtime.openai.api_base_url',
@@ -308,6 +315,9 @@ class STTConfigForm(BaseModel):
 
 class RealtimeConfigForm(BaseModel):
     ENABLED: bool = False
+    DUPLEX_ENABLED: bool = Field(default=False, strict=True)
+    DUPLEX_INPUT_FRAME_MS: DuplexInputFrameMs = AUDIO_REALTIME_DUPLEX_INPUT_FRAME_MS
+    DUPLEX_OUTPUT_SAMPLE_RATE: DuplexOutputSampleRate = AUDIO_REALTIME_DUPLEX_OUTPUT_SAMPLE_RATE
     PROVIDER: Literal['openai', 'azure'] = 'openai'
     AUTH_TYPE: Literal['api_key', 'microsoft_entra_id'] = 'api_key'
     OPENAI_API_BASE_URL: str = 'https://api.openai.com/v1'
